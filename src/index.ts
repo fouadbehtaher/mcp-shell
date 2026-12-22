@@ -5,7 +5,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { execa } from 'execa';
 import commandExists from 'command-exists';
+import path from 'node:path';
 import { updateConfig } from './config.js';
+import { splitCommand } from './lib/index.js';
 
 interface CommandResult {
   stdout: string;
@@ -47,6 +49,23 @@ const BLACKLISTED_COMMANDS = new Set([
 
   // Additional High-Risk Commands
   'mkfs', // Duplicate of above, filesystem creation - Data destruction risk
+
+  // Shells and wrappers: each of these runs another program named by its own
+  // arguments, which would get around a check on the first word alone.
+  'sh',
+  'bash',
+  'dash',
+  'zsh',
+  'ksh',
+  'fish',
+  'csh',
+  'tcsh',
+  'env', // Runs the program named in its arguments
+  'xargs', // Runs a program per input line
+  'nohup',
+  'setsid',
+  'timeout',
+  'busybox',
 ]);
 
 // Example validation function
@@ -108,17 +127,26 @@ class ShellServer {
 
       const command = request.params.arguments?.command as string;
       try {
-        const baseCommand = command.trim().split(/\s+/)[0];
-        if (!(await commandExists(baseCommand))) {
-          throw new Error(`Command not found: ${baseCommand}`);
+        // Split the string first, then check and run the same argv. The word
+        // that is validated is the program that is executed, and no shell sees
+        // the string, so a path-qualified command, a shell wrapper or a
+        // chained command cannot get around the blacklist.
+        const argv = splitCommand(command);
+        if (argv.length === 0) {
+          throw new Error('Empty command');
+        }
+
+        const baseCommand = path.basename(argv[0]);
+        if (!(await commandExists(argv[0]))) {
+          throw new Error(`Command not found: ${argv[0]}`);
         }
 
         if (!validateCommand(baseCommand)) {
           throw new Error(`Command not allowed: ${baseCommand}`);
         }
 
-        const { stdout, stderr } = await execa(command, [], {
-          shell: true,
+        const { stdout, stderr } = await execa(argv[0], argv.slice(1), {
+          shell: false,
           env: process.env,
         });
 
